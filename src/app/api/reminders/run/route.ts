@@ -1,17 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabaseAdmin";
 
-// Called once a day by an external scheduler (a Claude scheduled task).
-// Protected by a shared secret header rather than the cookie-based login,
-// since the caller isn't a browser session.
+// Runs the daily WhatsApp reminder check. Two ways this gets triggered:
+// 1. Automatically by Vercel Cron (see vercel.json) — Vercel sends a GET
+//    request with an `Authorization: Bearer <CRON_SECRET>` header that it
+//    adds itself when the CRON_SECRET env var is set.
+// 2. Manually, for testing — POST with an `x-reminder-secret` header equal
+//    to the REMINDER_SECRET env var.
 //
 // What it does:
 // 1. Finds work items that are due today or overdue and not yet done/filed.
 // 2. Sends a WhatsApp message via Twilio for each one not already reminded
 //    today (tracked in reminder_log so re-running the same day is a no-op).
-// 3. Returns the full due list, plus which items still need an email sent
-//    (email itself is sent by the caller via the Gmail connector, then it
-//    calls /api/reminders/mark-emailed to record it).
 
 function todayIso() {
   return new Date().toISOString().slice(0, 10);
@@ -26,6 +26,18 @@ type DueItemRow = {
   client_id: string;
   clients: { name: string; phone: string | null; email: string | null } | null;
 };
+
+function isAuthorized(req: NextRequest): boolean {
+  const cronAuth = req.headers.get("authorization");
+  if (cronAuth && process.env.CRON_SECRET && cronAuth === `Bearer ${process.env.CRON_SECRET}`) {
+    return true;
+  }
+  const manualSecret = req.headers.get("x-reminder-secret");
+  if (manualSecret && manualSecret === process.env.REMINDER_SECRET) {
+    return true;
+  }
+  return false;
+}
 
 async function sendWhatsApp(body: string): Promise<{ ok: boolean; error?: string }> {
   const sid = process.env.TWILIO_ACCOUNT_SID;
@@ -57,12 +69,7 @@ async function sendWhatsApp(body: string): Promise<{ ok: boolean; error?: string
   return { ok: true };
 }
 
-export async function POST(req: NextRequest) {
-  const secret = req.headers.get("x-reminder-secret");
-  if (!secret || secret !== process.env.REMINDER_SECRET) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
+async function runReminderCheck() {
   const db = supabaseAdmin();
   const today = todayIso();
 
@@ -81,13 +88,11 @@ export async function POST(req: NextRequest) {
   const items = dueItems ?? [];
   const whatsappSent: string[] = [];
   const whatsappSkipped: { id: string; reason: string }[] = [];
-  const needsEmail: string[] = [];
 
   for (const item of items) {
     const client = Array.isArray(item.clients) ? item.clients[0] : item.clients;
     const clientName = client?.name ?? "Unknown client";
 
-    // --- WhatsApp ---
     const { data: existingWa } = await db
       .from("reminder_log")
       .select("id")
@@ -96,56 +101,44 @@ export async function POST(req: NextRequest) {
       .eq("channel", "whatsapp")
       .maybeSingle();
 
-    if (!existingWa) {
-      const overdue = item.due_date && item.due_date < today;
-      const message = `Taxpert reminder: "${item.title}" for ${clientName} is ${
-        overdue ? "OVERDUE" : "due today"
-      } (${item.due_date}). Status: ${item.status}.`;
+    if (existingWa) continue;
 
-      const result = await sendWhatsApp(message);
-      if (result.ok) {
-        await db.from("reminder_log").insert({
-          work_item_id: item.id,
-          reminder_date: today,
-          channel: "whatsapp",
-        });
-        whatsappSent.push(item.id);
-      } else {
-        whatsappSkipped.push({ id: item.id, reason: result.error ?? "unknown error" });
-      }
-    }
+    const overdue = item.due_date !== null && item.due_date < today;
+    const message = `Taxpert reminder: "${item.title}" for ${clientName} is ${
+      overdue ? "OVERDUE" : "due today"
+    } (${item.due_date}). Status: ${item.status}.`;
 
-    // --- Email tracking ---
-    const { data: existingEmail } = await db
-      .from("reminder_log")
-      .select("id")
-      .eq("work_item_id", item.id)
-      .eq("reminder_date", today)
-      .eq("channel", "email")
-      .maybeSingle();
-
-    if (!existingEmail) {
-      needsEmail.push(item.id);
+    const result = await sendWhatsApp(message);
+    if (result.ok) {
+      await db.from("reminder_log").insert({
+        work_item_id: item.id,
+        reminder_date: today,
+        channel: "whatsapp",
+      });
+      whatsappSent.push(item.id);
+    } else {
+      whatsappSkipped.push({ id: item.id, reason: result.error ?? "unknown error" });
     }
   }
 
   return NextResponse.json({
     date: today,
-    due: items.map((item) => {
-      const client = Array.isArray(item.clients) ? item.clients[0] : item.clients;
-      return {
-        id: item.id,
-        title: item.title,
-        status: item.status,
-        due_date: item.due_date,
-        notes: item.notes,
-        client_name: client?.name ?? "Unknown client",
-        client_email: client?.email ?? null,
-        client_phone: client?.phone ?? null,
-      };
-    }),
+    dueCount: items.length,
     whatsappSent,
     whatsappSkipped,
-    needsEmail,
   });
+}
+
+export async function GET(req: NextRequest) {
+  if (!isAuthorized(req)) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  return runReminderCheck();
+}
+
+export async function POST(req: NextRequest) {
+  if (!isAuthorized(req)) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  return runReminderCheck();
 }
