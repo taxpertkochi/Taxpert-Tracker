@@ -36,6 +36,12 @@ function isAuthorized(req: NextRequest): boolean {
   if (manualSecret && manualSecret === process.env.REMINDER_SECRET) {
     return true;
   }
+  // Query-param fallback so this can be triggered by just visiting the URL
+  // in a browser (handy for manual testing without a REST client).
+  const querySecret = req.nextUrl.searchParams.get("secret");
+  if (querySecret && querySecret === process.env.REMINDER_SECRET) {
+    return true;
+  }
   return false;
 }
 
