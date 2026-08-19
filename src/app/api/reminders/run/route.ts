@@ -55,7 +55,16 @@ async function sendWhatsApp(body: string): Promise<{ ok: boolean; error?: string
     return { ok: false, error: "Twilio env vars not configured yet." };
   }
 
-  const params = new URLSearchParams({ From: from, To: to, Body: body });
+  const contentSid = process.env.TWILIO_CONTENT_SID; // e.g. "HX..." template for the sandbox
+
+  const params = contentSid
+    ? new URLSearchParams({
+        From: from,
+        To: to,
+        ContentSid: contentSid,
+        ContentVariables: JSON.stringify({ "1": body }),
+      })
+    : new URLSearchParams({ From: from, To: to, Body: body });
   const res = await fetch(
     `https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`,
     {
