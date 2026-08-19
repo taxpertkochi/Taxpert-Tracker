@@ -1,17 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabaseAdmin";
 
-// Runs the daily WhatsApp reminder check. Two ways this gets triggered:
+// Runs the daily reminder check. Two ways this gets triggered:
 // 1. Automatically by Vercel Cron (see vercel.json) — Vercel sends a GET
 //    request with an `Authorization: Bearer <CRON_SECRET>` header that it
 //    adds itself when the CRON_SECRET env var is set.
-// 2. Manually, for testing — POST with an `x-reminder-secret` header equal
-//    to the REMINDER_SECRET env var.
+// 2. Manually, for testing — POST (or GET) with an `x-reminder-secret`
+//    header, or a `?secret=` query param, equal to the REMINDER_SECRET env
+//    var.
 //
 // What it does:
 // 1. Finds work items that are due today or overdue and not yet done/filed.
-// 2. Sends a WhatsApp message via Twilio for each one not already reminded
+// 2. Sends a text message via Twilio for each one not already reminded
 //    today (tracked in reminder_log so re-running the same day is a no-op).
+//
+// Channel: SMS for now (works immediately on a Twilio trial account, no
+// business verification needed). WhatsApp needs a verified Twilio WhatsApp
+// Sender (Meta Business verification) — once that's approved, set
+// TWILIO_WHATSAPP_FROM/TO (and optionally TWILIO_CONTENT_SID for a template)
+// and this will prefer WhatsApp automatically.
 
 function todayIso() {
   return new Date().toISOString().slice(0, 10);
@@ -45,26 +52,13 @@ function isAuthorized(req: NextRequest): boolean {
   return false;
 }
 
-async function sendWhatsApp(body: string): Promise<{ ok: boolean; error?: string }> {
+async function sendTwilioMessage(params: URLSearchParams): Promise<{ ok: boolean; error?: string }> {
   const sid = process.env.TWILIO_ACCOUNT_SID;
   const token = process.env.TWILIO_AUTH_TOKEN;
-  const from = process.env.TWILIO_WHATSAPP_FROM; // e.g. "whatsapp:+14155238886"
-  const to = process.env.TWILIO_WHATSAPP_TO; // e.g. "whatsapp:+91XXXXXXXXXX"
-
-  if (!sid || !token || !from || !to) {
+  if (!sid || !token) {
     return { ok: false, error: "Twilio env vars not configured yet." };
   }
 
-  const contentSid = process.env.TWILIO_CONTENT_SID; // e.g. "HX..." template for the sandbox
-
-  const params = contentSid
-    ? new URLSearchParams({
-        From: from,
-        To: to,
-        ContentSid: contentSid,
-        ContentVariables: JSON.stringify({ "1": body }),
-      })
-    : new URLSearchParams({ From: from, To: to, Body: body });
   const res = await fetch(
     `https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`,
     {
@@ -84,6 +78,36 @@ async function sendWhatsApp(body: string): Promise<{ ok: boolean; error?: string
   return { ok: true };
 }
 
+async function sendReminder(body: string): Promise<{ ok: boolean; error?: string; channel: string }> {
+  const waFrom = process.env.TWILIO_WHATSAPP_FROM;
+  const waTo = process.env.TWILIO_WHATSAPP_TO;
+  const smsFrom = process.env.TWILIO_SMS_FROM;
+  const smsTo = process.env.TWILIO_SMS_TO;
+
+  // Prefer WhatsApp once it's properly configured (verified sender).
+  if (waFrom && waTo) {
+    const contentSid = process.env.TWILIO_CONTENT_SID;
+    const params = contentSid
+      ? new URLSearchParams({
+          From: waFrom,
+          To: waTo,
+          ContentSid: contentSid,
+          ContentVariables: JSON.stringify({ "1": body }),
+        })
+      : new URLSearchParams({ From: waFrom, To: waTo, Body: body });
+    const result = await sendTwilioMessage(params);
+    return { ...result, channel: "whatsapp" };
+  }
+
+  if (smsFrom && smsTo) {
+    const params = new URLSearchParams({ From: smsFrom, To: smsTo, Body: body });
+    const result = await sendTwilioMessage(params);
+    return { ...result, channel: "sms" };
+  }
+
+  return { ok: false, error: "No SMS or WhatsApp Twilio env vars configured yet.", channel: "none" };
+}
+
 async function runReminderCheck() {
   const db = supabaseAdmin();
   const today = todayIso();
@@ -101,46 +125,45 @@ async function runReminderCheck() {
   }
 
   const items = dueItems ?? [];
-  const whatsappSent: string[] = [];
-  const whatsappSkipped: { id: string; reason: string }[] = [];
+  const sent: { id: string; channel: string }[] = [];
+  const skipped: { id: string; reason: string }[] = [];
 
   for (const item of items) {
     const client = Array.isArray(item.clients) ? item.clients[0] : item.clients;
     const clientName = client?.name ?? "Unknown client";
 
-    const { data: existingWa } = await db
+    const { data: existing } = await db
       .from("reminder_log")
-      .select("id")
+      .select("id, channel")
       .eq("work_item_id", item.id)
       .eq("reminder_date", today)
-      .eq("channel", "whatsapp")
       .maybeSingle();
 
-    if (existingWa) continue;
+    if (existing) continue;
 
     const overdue = item.due_date !== null && item.due_date < today;
     const message = `Taxpert reminder: "${item.title}" for ${clientName} is ${
       overdue ? "OVERDUE" : "due today"
     } (${item.due_date}). Status: ${item.status}.`;
 
-    const result = await sendWhatsApp(message);
+    const result = await sendReminder(message);
     if (result.ok) {
       await db.from("reminder_log").insert({
         work_item_id: item.id,
         reminder_date: today,
-        channel: "whatsapp",
+        channel: result.channel as "whatsapp" | "sms",
       });
-      whatsappSent.push(item.id);
+      sent.push({ id: item.id, channel: result.channel });
     } else {
-      whatsappSkipped.push({ id: item.id, reason: result.error ?? "unknown error" });
+      skipped.push({ id: item.id, reason: result.error ?? "unknown error" });
     }
   }
 
   return NextResponse.json({
     date: today,
     dueCount: items.length,
-    whatsappSent,
-    whatsappSkipped,
+    sent,
+    skipped,
   });
 }
 

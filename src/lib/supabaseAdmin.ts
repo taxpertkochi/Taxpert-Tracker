@@ -32,7 +32,7 @@ export type ReminderLogRow = {
   id: string;
   work_item_id: string;
   reminder_date: string;
-  channel: "whatsapp" | "email";
+  channel: "whatsapp" | "sms" | "email";
   sent_at: string;
 };
 
@@ -62,7 +62,7 @@ type Database = {
         Insert: Partial<ReminderLogRow> & {
           work_item_id: string;
           reminder_date: string;
-          channel: "whatsapp" | "email";
+          channel: "whatsapp" | "sms" | "email";
         };
         Update: Partial<ReminderLogRow>;
         Relationships: [];
